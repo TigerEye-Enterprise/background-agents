@@ -169,6 +169,7 @@ class TestHarnessContracts:
         assert parse_harness_id("opencode") is HarnessId.OPENCODE
         assert parse_harness_id("claude") is HarnessId.CLAUDE
         assert parse_harness_id("codex") is HarnessId.CODEX
+        assert parse_harness_id("antigravity") is HarnessId.ANTIGRAVITY
         with pytest.raises(ValueError, match="Unsupported harness: 'unknown'"):
             parse_harness_id("unknown")
 

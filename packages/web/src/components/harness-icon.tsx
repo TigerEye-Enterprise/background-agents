@@ -1,5 +1,5 @@
 import { getHarnessLabel, type HarnessId } from "@open-inspect/shared/harnesses";
-import { AnthropicIcon, OpenCodeIcon, OpenAIIcon } from "@/components/ui/icons";
+import { AnthropicIcon, AntigravityIcon, OpenCodeIcon, OpenAIIcon } from "@/components/ui/icons";
 import { cn } from "@/lib/utils";
 
 /** Mark of the vendor behind each harness, so the picker reads at a glance. */
@@ -7,6 +7,7 @@ const HARNESS_ICONS = {
   opencode: OpenCodeIcon,
   claude: AnthropicIcon,
   codex: OpenAIIcon,
+  antigravity: AntigravityIcon,
 } as const satisfies Record<HarnessId, unknown>;
 
 export function HarnessIcon({ harness, className }: { harness: HarnessId; className?: string }) {

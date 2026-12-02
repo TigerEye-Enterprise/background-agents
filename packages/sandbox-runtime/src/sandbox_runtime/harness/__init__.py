@@ -13,6 +13,7 @@ from ..credentials.provider_credential_client import RuntimeCredentialClient
 from ..managed_mcp import ManagedMcpHarness, personal_names
 from ..memories import append_memory
 from ..model_prices import ModelPriceCatalog, default_catalog_path
+from .antigravity import AntigravityAcpHarness, AntigravityHarnessConfig, AntigravityProcessOwner
 from .base import (
     DEFAULT_HARNESS_ID,
     DETERMINISTIC_FAILURE_EXIT_CODE,
@@ -170,6 +171,15 @@ def build_agent_harness(
                 limits=limits,
                 credential_client=token_client,
                 prices=ModelPriceCatalog(default_catalog_path(os.environ), log),
+            )
+        case HarnessId.ANTIGRAVITY:
+            from pathlib import Path as _Path
+
+            workdir = _Path(os.environ.get("REPO_PATH") or "/workspace")
+            return AntigravityAcpHarness(
+                config=AntigravityHarnessConfig(workdir=workdir),
+                log=log,
+                limits=limits,
             )
     raise ValueError(f"Unsupported harness: {harness_id}")
 

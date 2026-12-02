@@ -26,7 +26,7 @@ import type {
   SessionProviderAuthMode,
 } from "./types/provider-accounts";
 
-export const HARNESS_IDS = ["opencode", "claude", "codex"] as const;
+export const HARNESS_IDS = ["opencode", "claude", "codex", "antigravity"] as const;
 export type HarnessId = (typeof HARNESS_IDS)[number];
 export const DEFAULT_HARNESS: HarnessId = "opencode";
 export const harnessIdSchema = z.enum(HARNESS_IDS);
@@ -76,6 +76,15 @@ export const HARNESS_CATALOG = {
     providerAuth: { openai: ["api_key", "provider_account"] },
     resume: "session_id",
     // MCP servers bind once per thread, so a personal grant could outlive its turn.
+    personalMcp: false,
+  },
+  // Google Antigravity CLI native ACP server (`agy acp --stdio`); DA4/DA5 direct sandbox sign-in only.
+  antigravity: {
+    label: "Antigravity",
+    selectionPolicy: "legacy_fallback",
+    modelFamilies: "any",
+    providerAuth: {},
+    resume: "session_id",
     personalMcp: false,
   },
 } as const satisfies Record<HarnessId, HarnessCapabilities>;

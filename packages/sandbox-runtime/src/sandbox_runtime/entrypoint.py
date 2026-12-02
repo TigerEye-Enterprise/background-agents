@@ -17,6 +17,7 @@ from .code_server import CodeServer
 from .codex_stager import CodexStager, resolve_codex_config_dir
 from .constants import VNC_DISPLAY, VNC_PASSWORD_ENV_VAR
 from .docker_service import DockerService
+from .harness.antigravity import AntigravityProcessOwner, resolve_antigravity_config_dir
 from .harness.base import HarnessId, HarnessProcessOwner
 from .image_build_context_start import (
     IMAGE_BUILD_CONTEXT_START_ARGUMENT,
@@ -79,6 +80,8 @@ def build_harness_process(
                 config_dir=resolve_codex_config_dir(),
                 mcp_packages=McpPackageInstaller(log),
             )
+        case HarnessId.ANTIGRAVITY:
+            return AntigravityProcessOwner(log, config_dir=resolve_antigravity_config_dir())
     raise ValueError(f"Unsupported harness: {config.harness}")
 
 
@@ -108,6 +111,8 @@ def harness_config_dir(harness: HarnessId, claude_config_dir: Path | None) -> Pa
             return claude_config_dir
         case HarnessId.CODEX:
             return resolve_codex_config_dir()
+        case HarnessId.ANTIGRAVITY:
+            return resolve_antigravity_config_dir()
     raise ValueError(f"Unsupported harness: {harness}")
 
 
