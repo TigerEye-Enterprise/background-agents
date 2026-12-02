@@ -52,7 +52,7 @@ describe("harness selection policy", () => {
 
 describe("harness catalog", () => {
   it("lists only harnesses the runtime can boot, built-in first", () => {
-    expect(HARNESS_IDS).toEqual(["opencode", "claude", "codex"]);
+    expect(HARNESS_IDS).toEqual(["opencode", "claude", "codex", "antigravity"]);
     expect(DEFAULT_HARNESS).toBe("opencode");
   });
 

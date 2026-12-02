@@ -949,3 +949,19 @@ export function IntegrationsIcon({ className }: IconProps) {
     </svg>
   );
 }
+
+export function AntigravityIcon({ className }: IconProps) {
+  return (
+    <svg
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      viewBox="0 0 24 24"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M12 3 4 21h4l4-9 4 9h4L12 3z" />
+    </svg>
+  );
+}
