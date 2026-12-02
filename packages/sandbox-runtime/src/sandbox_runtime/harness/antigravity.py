@@ -42,7 +42,8 @@ MAX_ACP_LINE_BYTES = 4 * 1024 * 1024
 RPC_TIMEOUT_SECONDS = 30.0
 STOP_TIMEOUT_SECONDS = 5.0
 
-_READ_KINDS = frozenset({"read", "search", "fetch"})
+_FILESYSTEM_READ_KINDS = frozenset({"read", "search"})
+_REMOTE_READ_KINDS = frozenset({"fetch"})
 _MUTATING_WORKSPACE_KINDS = frozenset({"edit", "write"})
 _SECRET_PATH_RE = re.compile(
     r"(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.git[\\/](?:credentials|config)|secrets?|vault|tigereye-secrets|auth\.json)(?:$|[\\/])",
@@ -51,6 +52,22 @@ _SECRET_PATH_RE = re.compile(
 _SENSITIVE_CONTENT_RE = re.compile(
     r"(?:/run/tigereye-secrets|/vault/secrets|\bchmod\s+777\b|\brm\s+-rf\s+/|\bcurl\b[^|\n]*\|\s*(?:ba)?sh\b)",
     re.IGNORECASE,
+)
+_FILE_SCHEME_RE = re.compile(r"\bfile://", re.IGNORECASE)
+_STRUCTURAL_PATH_KEYS = frozenset(
+    {
+        "path",
+        "file_path",
+        "filepath",
+        "target_file",
+        "targetfile",
+        "directory",
+        "dir",
+        "cwd",
+        "root",
+        "paths",
+        "files",
+    }
 )
 
 
@@ -74,15 +91,36 @@ def _pick_option_id(options: object, decision: str) -> str | None:
     return None
 
 
-def _is_inside_workspace(candidate: str, workspace_root: Path) -> bool:
-    root = workspace_root.resolve()
-    raw = Path(candidate)
-    resolved = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+def _resolve_inside_workspace(candidate: str, workspace_root: Path) -> tuple[bool, Path | None]:
     try:
-        resolved.relative_to(root)
-        return True
-    except ValueError:
-        return False
+        root = workspace_root.resolve()
+        raw = Path(candidate)
+        resolved = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+        return resolved.is_relative_to(root), resolved
+    except OSError:
+        return False, None
+
+
+def _extract_input_paths(value: object, depth: int = 0) -> list[str]:
+    if depth > 6 or value is None:
+        return []
+    if isinstance(value, list):
+        out: list[str] = []
+        for item in value:
+            out.extend(_extract_input_paths(item, depth + 1))
+        return out
+    if not isinstance(value, Mapping):
+        return []
+    out = []
+    for key, entry in value.items():
+        if isinstance(key, str) and key.lower() in _STRUCTURAL_PATH_KEYS:
+            if isinstance(entry, str):
+                out.append(entry)
+            elif isinstance(entry, list):
+                out.extend(item for item in entry if isinstance(item, str))
+        if isinstance(entry, (Mapping, list)):
+            out.extend(_extract_input_paths(entry, depth + 1))
+    return out
 
 
 def evaluate_acp_permission_request(
@@ -102,7 +140,10 @@ def evaluate_acp_permission_request(
     if not isinstance(raw_kind, str) or not raw_kind.strip():
         return False, "tool_kind_missing", _pick_option_id(options, "reject")
     kind = raw_kind.strip().lower()
-    if kind not in _READ_KINDS and kind not in _MUTATING_WORKSPACE_KINDS:
+    is_fs_read = kind in _FILESYSTEM_READ_KINDS
+    is_remote_read = kind in _REMOTE_READ_KINDS
+    is_mutating = kind in _MUTATING_WORKSPACE_KINDS
+    if not is_fs_read and not is_remote_read and not is_mutating:
         return False, f"unrecognised_or_disallowed_kind:{kind}", _pick_option_id(options, "reject")
 
     payload_parts: list[str] = []
@@ -113,22 +154,43 @@ def evaluate_acp_permission_request(
     payload = "\n".join(payload_parts)
     if _SENSITIVE_CONTENT_RE.search(payload) or _SECRET_PATH_RE.search(payload):
         return False, "sensitive_content_blocked", _pick_option_id(options, "reject")
+    if is_remote_read and _FILE_SCHEME_RE.search(payload):
+        return False, "fetch_local_file_blocked", _pick_option_id(options, "reject")
 
     raw_locations = tool_call.get("locations")
     locations = raw_locations if isinstance(raw_locations, list) else []
-    if kind in _MUTATING_WORKSPACE_KINDS and not locations:
+    if is_mutating and not locations:
         return False, "mutating_tool_missing_locations", _pick_option_id(options, "reject")
+    if is_fs_read and not locations:
+        return False, "filesystem_tool_missing_locations", _pick_option_id(options, "reject")
 
+    candidate_paths: list[str] = []
     for loc in locations:
         loc_path = loc.get("path") if isinstance(loc, Mapping) else None
         if not isinstance(loc_path, str) or not loc_path.strip():
             return False, "location_path_missing", _pick_option_id(options, "reject")
-        clean_path = loc_path.strip()
+        candidate_paths.append(loc_path.strip())
+    for input_path in _extract_input_paths(tool_call.get("rawInput")):
+        clean_input = input_path.strip()
+        if not clean_input:
+            return False, "location_path_missing", _pick_option_id(options, "reject")
+        candidate_paths.append(clean_input)
+
+    for clean_path in candidate_paths:
         if "\x00" in clean_path:
             return False, "location_null_byte_blocked", _pick_option_id(options, "reject")
         if _SECRET_PATH_RE.search(clean_path):
             return False, f"secret_path_blocked:{clean_path}", _pick_option_id(options, "reject")
-        if not _is_inside_workspace(clean_path, workspace_root):
+        inside, resolved = _resolve_inside_workspace(clean_path, workspace_root)
+        if resolved is None:
+            return (
+                False,
+                f"location_unresolvable:{clean_path}",
+                _pick_option_id(options, "reject"),
+            )
+        if _SECRET_PATH_RE.search(str(resolved)):
+            return False, f"secret_path_blocked:{clean_path}", _pick_option_id(options, "reject")
+        if not inside:
             return (
                 False,
                 f"location_outside_workspace:{clean_path}",

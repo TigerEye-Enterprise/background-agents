@@ -10,9 +10,6 @@ from typing import Any
 import pytest
 
 from sandbox_runtime.harness import (
-    AntigravityAcpHarness,
-    AntigravityHarnessConfig,
-    AntigravityProcessOwner,
     BridgeIdentity,
     HarnessId,
     HarnessPrompt,
@@ -21,6 +18,9 @@ from sandbox_runtime.harness import (
     build_agent_harness,
 )
 from sandbox_runtime.harness.antigravity import (
+    AntigravityAcpHarness,
+    AntigravityHarnessConfig,
+    AntigravityProcessOwner,
     evaluate_acp_permission_request,
     validate_da5_launch,
 )
@@ -157,6 +157,88 @@ def test_p6_permission_ignores_title_and_fails_closed(tmp_path: Path) -> None:
         tmp_path,
     )
     assert escape is False and "location_outside_workspace" in reason
+
+
+def test_p6_permission_requires_fs_locations_and_resolves_symlinks(tmp_path: Path) -> None:
+    options = [
+        {"optionId": "allow-1", "kind": "allow_once"},
+        {"optionId": "reject-1", "kind": "reject_once"},
+    ]
+    ws = tmp_path / "ws"
+    outside = tmp_path / "outside"
+    ws.mkdir()
+    outside.mkdir()
+    (outside / "file.txt").write_text("outside", encoding="utf-8")
+
+    ok_no_loc, reason, opt = evaluate_acp_permission_request(
+        {"toolCall": {"kind": "read", "rawInput": {"path": "/etc/passwd"}}, "options": options},
+        ws,
+    )
+    assert (
+        ok_no_loc is False and reason == "filesystem_tool_missing_locations" and opt == "reject-1"
+    )
+
+    ok_search, reason, _ = evaluate_acp_permission_request(
+        {"toolCall": {"kind": "search"}, "options": options},
+        ws,
+    )
+    assert ok_search is False and reason == "filesystem_tool_missing_locations"
+
+    ok_mismatch, reason, _ = evaluate_acp_permission_request(
+        {
+            "toolCall": {
+                "kind": "read",
+                "locations": [{"path": str(ws / "note.md")}],
+                "rawInput": {"path": "/etc/passwd"},
+            },
+            "options": options,
+        },
+        ws,
+    )
+    assert ok_mismatch is False and "location_outside_workspace" in reason
+
+    ok_fetch, reason, _ = evaluate_acp_permission_request(
+        {
+            "toolCall": {"kind": "fetch", "rawInput": {"url": "https://example.com"}},
+            "options": options,
+        },
+        ws,
+    )
+    assert ok_fetch is True and reason == "p6_allowed:fetch"
+
+    bad_fetch, reason, _ = evaluate_acp_permission_request(
+        {
+            "toolCall": {"kind": "fetch", "rawInput": {"url": "file:///etc/passwd"}},
+            "options": options,
+        },
+        ws,
+    )
+    assert bad_fetch is False and reason == "fetch_local_file_blocked"
+
+    linked_outside = ws / "linked"
+    linked_outside.symlink_to(outside, target_is_directory=True)
+    for rel in ("file.txt", "new_dir/child.txt"):
+        sym_escape, reason, _ = evaluate_acp_permission_request(
+            {
+                "toolCall": {"kind": "edit", "locations": [{"path": str(linked_outside / rel)}]},
+                "options": options,
+            },
+            ws,
+        )
+        assert sym_escape is False and "location_outside_workspace" in reason
+
+    secret_file = ws / ".env"
+    secret_file.write_text("SECRET=1", encoding="utf-8")
+    benign_link = ws / "benign.txt"
+    benign_link.symlink_to(secret_file)
+    sym_secret, reason, _ = evaluate_acp_permission_request(
+        {
+            "toolCall": {"kind": "read", "locations": [{"path": str(benign_link)}]},
+            "options": options,
+        },
+        ws,
+    )
+    assert sym_secret is False and "secret_path_blocked" in reason
 
 
 def test_build_agent_harness_returns_antigravity(
