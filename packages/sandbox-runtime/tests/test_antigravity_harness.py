@@ -126,6 +126,25 @@ for line in sys.stdin:
             sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": True, "result": {}}) + "\\n")
             sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}, "error": None}) + "\\n")
             sys.stdout.flush()
+        elif text == "ENV_CHECK":
+            leaked = [k for k in os.environ if k.startswith(("ANTHROPIC_", "OPENAI_", "OTEL_EXPORTER"))]
+            b7_ok = (
+                os.environ.get("OTEL_SDK_DISABLED") == "true"
+                and os.environ.get("ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS") == "false"
+                and not leaked
+            )
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": params["sessionId"],
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ENV_OK" if b7_ok else f"ENV_BAD:{leaked}"}},
+            }}) + "\\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}) + "\\n")
+            sys.stdout.flush()
+        elif text == "OVERSIZE_AND_RPC":
+            active = rid
+            # 5 MiB oversized line (> MAX_ACP_LINE_BYTES) should be skipped without breaking _read_loop.
+            sys.stdout.write(("x" * (5 * 1024 * 1024)) + "\\n")
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": 999, "method": "unsupported/ping", "params": {}}) + "\\n")
+            sys.stdout.flush()
         elif text in {"CANCEL_ME", "HANG"}:
             active = rid
         else:
@@ -135,6 +154,16 @@ for line in sys.stdin:
             }}) + "\\n")
             sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}}) + "\\n")
             sys.stdout.flush()
+    elif rid == 999 and active is not None:
+        pid = active
+        active = None
+        code = (msg.get("error") or {}).get("code")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "agy-sess-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"rpc-code:{code}"}},
+        }}) + "\\n")
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": pid, "result": {"stopReason": "end_turn"}}) + "\\n")
+        sys.stdout.flush()
     elif rid in {901, 902} and active is not None:
         pid = active
         active = None
@@ -344,9 +373,17 @@ def test_p6_permission_hardens_fetch_content_symlinks_depth_and_locations(tmp_pa
         "file:///etc/passwd",
         "http://docs.example.com/guide",
         "https://127.0.0.1:9600/mcp",
+        "https://127.1/admin",
+        "https://0177.0.0.1/admin",
+        "https://0x7f.0.0.1/admin",
+        "https://169.254.43518/latest",
         "https://localhost/admin",
+        "https://localhost./admin",
         "https://169.254.169.254/latest/meta-data",
         "https://10.66.19.102/health",
+        "https://[::ffff:127.0.0.1]/admin",
+        "https://[::ffff:7f00:1]/admin",
+        "https://[fe90::1]/admin",
     ):
         bad_fetch, reason, _ = evaluate_acp_permission_request(
             {
@@ -356,6 +393,16 @@ def test_p6_permission_hardens_fetch_content_symlinks_depth_and_locations(tmp_pa
             ws,
         )
         assert bad_fetch is False, f"expected {bad_url} to be blocked, got reason={reason}"
+
+    for tilde_path in ("~/.ssh/id_rsa", "~/notes.txt", "~root/.bashrc"):
+        tilde_res, reason, _ = evaluate_acp_permission_request(
+            {
+                "toolCall": {"kind": "read", "locations": [{"path": tilde_path}]},
+                "options": options,
+            },
+            ws,
+        )
+        assert tilde_res is False and reason == "tilde_path_blocked"
 
     linked_outside = ws / "linked"
     linked_outside.symlink_to(outside, target_is_directory=True)
@@ -579,3 +626,84 @@ async def test_antigravity_acp_timeouts_zero_budget_cancellation_and_open_failur
             await ext_cancel
     finally:
         await harness.close()
+
+
+async def test_antigravity_acp_env_scrub_oversized_line_rpc_32601_and_sigkill(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sandbox_runtime.harness.antigravity as agy_mod
+
+    monkeypatch.setattr(agy_mod, "STOP_TIMEOUT_SECONDS", 0.05)
+    wrapper = _write_fake_agy(tmp_path)
+    harness = AntigravityAcpHarness(
+        config=AntigravityHarnessConfig(workdir=tmp_path, binary=str(wrapper)),
+        log=_DummyLog(),
+        limits=PromptLimits(5.0, 5.0, 2.0),
+        environ={
+            "PATH": f"{tmp_path}:{Path(sys.executable).parent}",
+            "ANTHROPIC_API_KEY": "sk-should-strip",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "https://otel.invalid",
+            "FAKE_IGNORE_SIGTERM": "1",
+        },
+    )
+    await harness.open()
+    proc = harness._process
+    assert proc is not None
+    events: list[dict[str, Any]] = []
+
+    async def emit(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    try:
+        env_out = await harness.run_prompt(
+            HarnessPrompt(message_id="m-env", text="ENV_CHECK"), emit
+        )
+        assert env_out.success is True
+        assert {"type": "token", "text": "ENV_OK"} in events
+
+        rpc_out = await harness.run_prompt(
+            HarnessPrompt(message_id="m-rpc", text="OVERSIZE_AND_RPC"), emit
+        )
+        assert rpc_out.success is True
+        assert {"type": "token", "text": "rpc-code:-32601"} in events
+
+        assert await harness.stop_execution(0.05) is True
+        assert proc.returncode is not None
+    finally:
+        await harness.close()
+
+
+async def test_antigravity_acp_run_prompt_drains_trailing_updates_without_orphan_drop(
+    tmp_path: Path,
+) -> None:
+    harness = AntigravityAcpHarness(
+        config=AntigravityHarnessConfig(workdir=tmp_path, binary="agy"),
+        log=_DummyLog(),
+        limits=PromptLimits(5.0, 5.0, 1.0),
+    )
+    harness.session_id = "agy-sess-1"
+    loop = asyncio.get_running_loop()
+
+    async def fake_request(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        # Resolve prompt_task before the queued update arrives on the next loop tick.
+        loop.call_soon(
+            harness._updates.put_nowait,
+            {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "trailing-chunk"},
+                }
+            },
+        )
+        return {"stopReason": "end_turn"}
+
+    harness._request = fake_request  # type: ignore[method-assign]
+    events: list[dict[str, Any]] = []
+
+    async def emit(ev: dict[str, Any]) -> None:
+        await asyncio.sleep(0)
+        events.append(ev)
+
+    out = await harness.run_prompt(HarnessPrompt(message_id="m-trail", text="hi"), emit)
+    assert out.success is True
+    assert {"type": "token", "text": "trailing-chunk"} in events

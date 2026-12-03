@@ -16,7 +16,8 @@ import ipaddress
 import json
 import os
 import re
-from collections.abc import Awaitable, Callable, Mapping
+import socket
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -58,6 +59,7 @@ _SENSITIVE_CONTENT_RE = re.compile(
     re.IGNORECASE,
 )
 _FILE_SCHEME_RE = re.compile(r"\bfile://", re.IGNORECASE)
+_TILDE_PATH_RE = re.compile(r"^~[^\\/]*(?:[\\/]|$)")
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 _STRUCTURAL_PATH_KEYS = frozenset(
     {
@@ -181,10 +183,14 @@ class _InputDepthError(ValueError):
     """Raised when tool input exceeds the structural inspection depth limit."""
 
 
-def _extract_input_paths(
+def _extract_tree_strings(
     value: object,
-    depth: int = 0,
     *,
+    is_target_key: Any,
+    match_scalar: Any,
+    strip_scalar: bool,
+    ignore_prose_keys: bool,
+    depth: int = 0,
     in_prose_key: bool = False,
 ) -> list[str]:
     if depth > MAX_RAW_INPUT_DEPTH:
@@ -192,72 +198,84 @@ def _extract_input_paths(
     if value is None:
         return []
     if isinstance(value, str):
-        if not in_prose_key and _PATH_VALUE_RE.match(value.strip()):
-            return [value]
+        if not in_prose_key and match_scalar(value):
+            return [value.strip() if strip_scalar else value]
         return []
     if isinstance(value, list):
         out: list[str] = []
         for item in value:
-            out.extend(_extract_input_paths(item, depth + 1, in_prose_key=in_prose_key))
+            out.extend(
+                _extract_tree_strings(
+                    item,
+                    is_target_key=is_target_key,
+                    match_scalar=match_scalar,
+                    strip_scalar=strip_scalar,
+                    ignore_prose_keys=ignore_prose_keys,
+                    depth=depth + 1,
+                    in_prose_key=in_prose_key,
+                )
+            )
         return out
     if not isinstance(value, Mapping):
         return []
     out = []
     for key, entry in value.items():
         key_l = key.lower() if isinstance(key, str) else ""
-        is_path_key = bool(
-            key_l and (key_l in _STRUCTURAL_PATH_KEYS or _PATH_KEY_SUFFIX_RE.search(key_l))
+        if key_l and is_target_key(key_l):
+            if isinstance(entry, str):
+                out.append(entry.strip() if strip_scalar else entry)
+                continue
+            if isinstance(entry, list):
+                for item in entry:
+                    if isinstance(item, str):
+                        out.append(item.strip() if strip_scalar else item)
+                    elif isinstance(item, (Mapping, list)):
+                        out.extend(
+                            _extract_tree_strings(
+                                item,
+                                is_target_key=is_target_key,
+                                match_scalar=match_scalar,
+                                strip_scalar=strip_scalar,
+                                ignore_prose_keys=ignore_prose_keys,
+                                depth=depth + 1,
+                            )
+                        )
+                continue
+        out.extend(
+            _extract_tree_strings(
+                entry,
+                is_target_key=is_target_key,
+                match_scalar=match_scalar,
+                strip_scalar=strip_scalar,
+                ignore_prose_keys=ignore_prose_keys,
+                depth=depth + 1,
+                in_prose_key=ignore_prose_keys and key_l in _PROSE_VALUE_KEYS,
+            )
         )
-        is_prose = key_l in _PROSE_VALUE_KEYS
-        if is_path_key:
-            if isinstance(entry, str):
-                out.append(entry)
-                continue
-            if isinstance(entry, list):
-                for item in entry:
-                    if isinstance(item, str):
-                        out.append(item)
-                    elif isinstance(item, (Mapping, list)):
-                        out.extend(_extract_input_paths(item, depth + 1))
-                continue
-            if isinstance(entry, Mapping):
-                out.extend(_extract_input_paths(entry, depth + 1))
-                continue
-        out.extend(_extract_input_paths(entry, depth + 1, in_prose_key=is_prose))
     return out
 
 
-def _extract_fetch_urls(value: object, depth: int = 0) -> list[str]:
-    if depth > MAX_RAW_INPUT_DEPTH:
-        raise _InputDepthError("raw_input_depth_exceeded")
-    if value is None:
-        return []
-    if isinstance(value, str):
-        stripped = value.strip()
-        return [stripped] if _URL_SCHEME_RE.match(stripped) else []
-    if isinstance(value, list):
-        out: list[str] = []
-        for item in value:
-            out.extend(_extract_fetch_urls(item, depth + 1))
-        return out
-    if not isinstance(value, Mapping):
-        return []
-    out = []
-    for key, entry in value.items():
-        key_l = key.lower() if isinstance(key, str) else ""
-        if key_l in _STRUCTURAL_URL_KEYS:
-            if isinstance(entry, str):
-                out.append(entry.strip())
-                continue
-            if isinstance(entry, list):
-                for item in entry:
-                    if isinstance(item, str):
-                        out.append(item.strip())
-                    elif isinstance(item, (Mapping, list)):
-                        out.extend(_extract_fetch_urls(item, depth + 1))
-                continue
-        out.extend(_extract_fetch_urls(entry, depth + 1))
-    return out
+def _is_path_key(key_l: str) -> bool:
+    return key_l in _STRUCTURAL_PATH_KEYS or bool(_PATH_KEY_SUFFIX_RE.search(key_l))
+
+
+def _is_global_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return _is_global_public_ip(addr.ipv4_mapped)
+        if addr.sixtofour is not None:
+            return _is_global_public_ip(addr.sixtofour)
+        if addr.teredo is not None:
+            return False
+    return (
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
+    )
 
 
 def _is_public_https_url(raw_url: str) -> bool:
@@ -275,16 +293,14 @@ def _is_public_https_url(raw_url: str) -> bool:
     try:
         addr = ipaddress.ip_address(host)
     except ValueError:
-        return "." in host
-    return (
-        addr.is_global
-        and not addr.is_private
-        and not addr.is_loopback
-        and not addr.is_link_local
-        and not addr.is_multicast
-        and not addr.is_reserved
-        and not addr.is_unspecified
-    )
+        if "%" in host:
+            return False
+        try:
+            packed = socket.inet_aton(host)
+        except OSError:
+            return "." in host
+        return _is_global_public_ip(ipaddress.IPv4Address(packed))
+    return _is_global_public_ip(addr)
 
 
 def evaluate_acp_permission_request(
@@ -333,12 +349,36 @@ def evaluate_acp_permission_request(
         return reject("filesystem_tool_missing_locations")
 
     try:
-        raw_input_paths = _extract_input_paths(tool_call.get("rawInput"))
-        content_paths = _extract_input_paths(tool_call.get("content"))
+        raw_input_paths = _extract_tree_strings(
+            tool_call.get("rawInput"),
+            is_target_key=_is_path_key,
+            match_scalar=lambda s: bool(_PATH_VALUE_RE.match(s.strip())),
+            strip_scalar=False,
+            ignore_prose_keys=True,
+        )
+        content_paths = _extract_tree_strings(
+            tool_call.get("content"),
+            is_target_key=_is_path_key,
+            match_scalar=lambda s: bool(_PATH_VALUE_RE.match(s.strip())),
+            strip_scalar=False,
+            ignore_prose_keys=True,
+        )
         fetch_urls = (
             [
-                *_extract_fetch_urls(tool_call.get("rawInput")),
-                *_extract_fetch_urls(tool_call.get("content")),
+                *_extract_tree_strings(
+                    tool_call.get("rawInput"),
+                    is_target_key=lambda k: k in _STRUCTURAL_URL_KEYS,
+                    match_scalar=lambda s: bool(_URL_SCHEME_RE.match(s.strip())),
+                    strip_scalar=True,
+                    ignore_prose_keys=False,
+                ),
+                *_extract_tree_strings(
+                    tool_call.get("content"),
+                    is_target_key=lambda k: k in _STRUCTURAL_URL_KEYS,
+                    match_scalar=lambda s: bool(_URL_SCHEME_RE.match(s.strip())),
+                    strip_scalar=True,
+                    ignore_prose_keys=False,
+                ),
             ]
             if is_remote_read
             else []
@@ -372,6 +412,8 @@ def evaluate_acp_permission_request(
             return reject("location_null_byte_blocked")
         if _FILE_SCHEME_RE.search(clean_path):
             return reject("file_uri_blocked")
+        if _TILDE_PATH_RE.match(clean_path):
+            return reject("tilde_path_blocked")
         if _SECRET_PATH_RE.search(clean_path):
             return reject(f"secret_path_blocked:{clean_path}")
         inside, resolved = _resolve_inside_workspace(clean_path, workspace_root)
@@ -558,9 +600,7 @@ class AntigravityAcpHarness:
             raise HarnessStartError("Antigravity ACP session/new returned no sessionId")
         self.session_id = sid
 
-    async def _emit_item(
-        self, item: Mapping[str, Any], emit: Callable[[BridgeEvent], Awaitable[None]]
-    ) -> None:
+    async def _emit_item(self, item: Mapping[str, Any], emit: EventSink) -> None:
         event = self._translate_update(item)
         if event is not None:
             await emit(event)
@@ -592,6 +632,14 @@ class AntigravityAcpHarness:
                 name="agy-acp-prompt",
             )
             get_task: asyncio.Task[dict[str, Any] | None] | None = None
+
+            async def _cancel_prompt() -> None:
+                prompt_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await self.abort()
+                with contextlib.suppress(BaseException):
+                    await prompt_task
+
             try:
                 while not prompt_task.done():
                     get_task = asyncio.create_task(self._updates.get())
@@ -601,10 +649,7 @@ class AntigravityAcpHarness:
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if not done:
-                        prompt_task.cancel()
-                        await self.abort()
-                        with contextlib.suppress(BaseException):
-                            await prompt_task
+                        await _cancel_prompt()
                         return TurnOutcome.failed(
                             "Antigravity ACP turn timed out due to inactivity"
                         )
@@ -614,6 +659,18 @@ class AntigravityAcpHarness:
                         if item is None:
                             break
                         await self._emit_item(item, emit)
+                    else:
+                        get_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await get_task
+                        if not get_task.cancelled():
+                            item = get_task.result()
+                            get_task = None
+                            if item is None:
+                                break
+                            await self._emit_item(item, emit)
+                        else:
+                            get_task = None
 
                 while not self._updates.empty():
                     item = self._updates.get_nowait()
@@ -622,22 +679,13 @@ class AntigravityAcpHarness:
 
                 result = await prompt_task
             except asyncio.CancelledError:
-                prompt_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await self.abort()
-                    await prompt_task
+                await _cancel_prompt()
                 raise
             except TimeoutError:
-                prompt_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await self.abort()
-                    await prompt_task
+                await _cancel_prompt()
                 return TurnOutcome.failed("Antigravity ACP turn exceeded max duration")
             except Exception as exc:
-                prompt_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await self.abort()
-                    await prompt_task
+                await _cancel_prompt()
                 return TurnOutcome.failed(str(exc) or exc.__class__.__name__)
             finally:
                 if get_task is not None and not get_task.done():
