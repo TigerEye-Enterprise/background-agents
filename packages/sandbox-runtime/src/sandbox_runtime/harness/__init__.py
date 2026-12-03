@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..claude_stager import ClaudeHarnessHandoff
 from ..codex_stager import CodexHarnessHandoff
 from ..credentials.openai_access_token_client import OpenAIAccessTokenClient
 from ..credentials.provider_credential_client import RuntimeCredentialClient
+from ..harness_stager import HarnessHandoff
 from ..managed_mcp import ManagedMcpHarness, personal_names
 from ..memories import append_memory
 from ..model_prices import ModelPriceCatalog, default_catalog_path
-from .antigravity import AntigravityAcpHarness, AntigravityHarnessConfig, AntigravityProcessOwner
+from .antigravity import (
+    AntigravityAcpHarness,
+    AntigravityHarnessConfig,
+    resolve_antigravity_handoff_path,
+)
 from .base import (
     DEFAULT_HARNESS_ID,
     DETERMINISTIC_FAILURE_EXIT_CODE,
@@ -36,8 +42,6 @@ from .opencode_client import OpenCodeClient
 from .tools import ToolServerConfig
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from ..attachment_processor import AttachmentProcessor
     from ..log_config import StructuredLogger
 
@@ -173,9 +177,11 @@ def build_agent_harness(
                 prices=ModelPriceCatalog(default_catalog_path(os.environ), log),
             )
         case HarnessId.ANTIGRAVITY:
-            from pathlib import Path as _Path
-
-            workdir = _Path(os.environ.get("REPO_PATH") or "/workspace")
+            handoff_path = resolve_antigravity_handoff_path()
+            if handoff_path.exists():
+                workdir = HarnessHandoff.read(handoff_path).workdir
+            else:
+                workdir = Path((os.environ.get("REPO_PATH") or "").strip() or "/workspace")
             return AntigravityAcpHarness(
                 config=AntigravityHarnessConfig(workdir=workdir),
                 log=log,

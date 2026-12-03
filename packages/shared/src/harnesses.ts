@@ -128,11 +128,17 @@ export function checkHarnessPromptCompatibility(
   );
 }
 
+/** Direct sandbox sign-in harnesses hold no control-plane provider auth matrix. */
+function usesDirectSandboxAuth(harness: HarnessId): boolean {
+  return Object.keys(HARNESS_CATALOG[harness].providerAuth).length === 0;
+}
+
 /** Routing input, unlike UI preferences, must not bind unreachable strict-harness accounts. */
 export function selectHarnessProviderSelections(
   harness: HarnessId,
   selections: ModelProviderSelections
 ): ModelProviderSelections {
+  if (usesDirectSandboxAuth(harness)) return {};
   const capabilities = getHarnessCapabilities(harness);
   if (capabilities.selectionPolicy === "legacy_fallback") return selections;
   return Object.fromEntries(
@@ -161,6 +167,7 @@ export function harnessSupportsProviderAuth(
   provider: string,
   mode: SessionProviderAuthMode
 ): boolean {
+  if (usesDirectSandboxAuth(harness)) return false;
   if (mode === "legacy_scoped_oauth")
     return getHarnessCapabilities(harness).selectionPolicy === "legacy_fallback";
   const modes = getHarnessCapabilities(harness).providerAuth[provider];
@@ -255,6 +262,12 @@ export function checkHarnessCompatibility(
   const { provider } = extractProviderAndModel(model);
   const mode = providerAuthModes?.[provider];
   if (mode && !harnessSupportsProviderAuth(harness, provider, mode)) {
+    if (usesDirectSandboxAuth(harness)) {
+      return {
+        code: "provider_auth",
+        message: `The ${label} harness uses direct sandbox sign-in only and cannot use external ${provider} credentials.`,
+      };
+    }
     return {
       code: "provider_auth",
       message:

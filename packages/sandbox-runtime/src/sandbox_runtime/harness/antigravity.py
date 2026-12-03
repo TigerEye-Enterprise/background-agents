@@ -12,14 +12,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
+from ..harness_stager import HarnessHandoff
 from ..process_output import terminate_owned_subprocess
 from .base import (
     BridgeEvent,
@@ -39,6 +42,7 @@ if TYPE_CHECKING:
 AGY_BINARY = "agy"
 DEFAULT_ANTIGRAVITY_CONFIG_DIR_NAME = ".openinspect/antigravity"
 MAX_ACP_LINE_BYTES = 4 * 1024 * 1024
+MAX_RAW_INPUT_DEPTH = 6
 RPC_TIMEOUT_SECONDS = 30.0
 STOP_TIMEOUT_SECONDS = 5.0
 
@@ -54,13 +58,25 @@ _SENSITIVE_CONTENT_RE = re.compile(
     re.IGNORECASE,
 )
 _FILE_SCHEME_RE = re.compile(r"\bfile://", re.IGNORECASE)
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 _STRUCTURAL_PATH_KEYS = frozenset(
     {
         "path",
+        "file",
         "file_path",
         "filepath",
+        "filename",
+        "uri",
+        "src",
+        "source",
+        "dest",
+        "destination",
+        "target",
         "target_file",
         "targetfile",
+        "old_path",
+        "new_path",
+        "search_path",
         "directory",
         "dir",
         "cwd",
@@ -69,6 +85,22 @@ _STRUCTURAL_PATH_KEYS = frozenset(
         "files",
     }
 )
+_STRUCTURAL_URL_KEYS = frozenset({"url", "uri", "href", "endpoint", "urls", "target"})
+_PROSE_VALUE_KEYS = frozenset(
+    {"text", "oldtext", "newtext", "old_string", "new_string", "description", "reason", "query"}
+)
+_PATH_KEY_SUFFIX_RE = re.compile(r"(?:^|_)(?:path|file|dir|uri|source|dest|target|cwd|root)s?$")
+_PATH_VALUE_RE = re.compile(r"^(?:file://|~/|/|\.\.(?:[\\/]|$)|[A-Za-z]:[\\/])")
+_STRIPPED_ENV_PREFIXES = (
+    "ANTHROPIC_",
+    "OPENAI_",
+    "CODEX_",
+    "MODAL_",
+    "OTEL_",
+    "OI_MCP_",
+    "CLAUDE_CODE_",
+    "XAI_",
+)
 
 
 def resolve_antigravity_config_dir() -> Path:
@@ -76,12 +108,26 @@ def resolve_antigravity_config_dir() -> Path:
     return Path.home() / DEFAULT_ANTIGRAVITY_CONFIG_DIR_NAME
 
 
+def resolve_antigravity_handoff_path(config_dir: Path | None = None) -> Path:
+    """Non-secret supervisor-to-bridge handoff file for the Antigravity harness."""
+    return (config_dir or resolve_antigravity_config_dir()) / "handoff.json"
+
+
+def _clean_antigravity_env(parent: Mapping[str, str]) -> dict[str, str]:
+    """Strip unrelated provider/telemetry env and suppress ADK/OTel span body export (B7)."""
+    env = {
+        key: value for key, value in parent.items() if not key.startswith(_STRIPPED_ENV_PREFIXES)
+    }
+    env["OTEL_SDK_DISABLED"] = "true"
+    env["ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS"] = "false"
+    return env
+
+
 def _pick_option_id(options: object, decision: str) -> str | None:
     if not isinstance(options, list):
         return None
-    preferred = (
-        ("allow_once", "allow_always") if decision == "allow" else ("reject_once", "reject_always")
-    )
+    # P6: never escalate from allow_once to persistent allow_always.
+    preferred = ("allow_once",) if decision == "allow" else ("reject_once", "reject_always")
     for target_kind in preferred:
         for opt in options:
             if isinstance(opt, dict) and opt.get("kind") == target_kind:
@@ -92,35 +138,153 @@ def _pick_option_id(options: object, decision: str) -> str | None:
 
 
 def _resolve_inside_workspace(candidate: str, workspace_root: Path) -> tuple[bool, Path | None]:
+    """Resolve `candidate` component-by-component so `link/..` cannot mask symlink escapes."""
     try:
-        root = workspace_root.resolve()
+        root = workspace_root.resolve(strict=False)
         raw = Path(candidate)
-        resolved = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+        if raw.is_absolute():
+            current = Path(raw.anchor).resolve(strict=False)
+            parts = raw.parts[1:]
+        else:
+            current = root
+            parts = raw.parts
+
+        missing_tail: list[str] = []
+        for part in parts:
+            if not part or part == ".":
+                continue
+            if part == "..":
+                if missing_tail:
+                    missing_tail.pop()
+                else:
+                    current = current.parent
+                continue
+            if missing_tail:
+                missing_tail.append(part)
+                continue
+            next_path = current / part
+            if next_path.is_symlink():
+                # strict=True fails closed on symlink loops (ELOOP) and dangling targets.
+                current = next_path.resolve(strict=True)
+            elif next_path.exists():
+                current = next_path
+            else:
+                missing_tail.append(part)
+
+        resolved = current.joinpath(*missing_tail) if missing_tail else current
         return resolved.is_relative_to(root), resolved
-    except OSError:
+    except (OSError, RuntimeError):
         return False, None
 
 
-def _extract_input_paths(value: object, depth: int = 0) -> list[str]:
-    if depth > 6 or value is None:
+class _InputDepthError(ValueError):
+    """Raised when tool input exceeds the structural inspection depth limit."""
+
+
+def _extract_input_paths(
+    value: object,
+    depth: int = 0,
+    *,
+    in_prose_key: bool = False,
+) -> list[str]:
+    if depth > MAX_RAW_INPUT_DEPTH:
+        raise _InputDepthError("raw_input_depth_exceeded")
+    if value is None:
+        return []
+    if isinstance(value, str):
+        if not in_prose_key and _PATH_VALUE_RE.match(value.strip()):
+            return [value]
         return []
     if isinstance(value, list):
         out: list[str] = []
         for item in value:
-            out.extend(_extract_input_paths(item, depth + 1))
+            out.extend(_extract_input_paths(item, depth + 1, in_prose_key=in_prose_key))
         return out
     if not isinstance(value, Mapping):
         return []
     out = []
     for key, entry in value.items():
-        if isinstance(key, str) and key.lower() in _STRUCTURAL_PATH_KEYS:
+        key_l = key.lower() if isinstance(key, str) else ""
+        is_path_key = bool(
+            key_l and (key_l in _STRUCTURAL_PATH_KEYS or _PATH_KEY_SUFFIX_RE.search(key_l))
+        )
+        is_prose = key_l in _PROSE_VALUE_KEYS
+        if is_path_key:
             if isinstance(entry, str):
                 out.append(entry)
-            elif isinstance(entry, list):
-                out.extend(item for item in entry if isinstance(item, str))
-        if isinstance(entry, (Mapping, list)):
-            out.extend(_extract_input_paths(entry, depth + 1))
+                continue
+            if isinstance(entry, list):
+                for item in entry:
+                    if isinstance(item, str):
+                        out.append(item)
+                    elif isinstance(item, (Mapping, list)):
+                        out.extend(_extract_input_paths(item, depth + 1))
+                continue
+            if isinstance(entry, Mapping):
+                out.extend(_extract_input_paths(entry, depth + 1))
+                continue
+        out.extend(_extract_input_paths(entry, depth + 1, in_prose_key=is_prose))
     return out
+
+
+def _extract_fetch_urls(value: object, depth: int = 0) -> list[str]:
+    if depth > MAX_RAW_INPUT_DEPTH:
+        raise _InputDepthError("raw_input_depth_exceeded")
+    if value is None:
+        return []
+    if isinstance(value, str):
+        stripped = value.strip()
+        return [stripped] if _URL_SCHEME_RE.match(stripped) else []
+    if isinstance(value, list):
+        out: list[str] = []
+        for item in value:
+            out.extend(_extract_fetch_urls(item, depth + 1))
+        return out
+    if not isinstance(value, Mapping):
+        return []
+    out = []
+    for key, entry in value.items():
+        key_l = key.lower() if isinstance(key, str) else ""
+        if key_l in _STRUCTURAL_URL_KEYS:
+            if isinstance(entry, str):
+                out.append(entry.strip())
+                continue
+            if isinstance(entry, list):
+                for item in entry:
+                    if isinstance(item, str):
+                        out.append(item.strip())
+                    elif isinstance(item, (Mapping, list)):
+                        out.extend(_extract_fetch_urls(item, depth + 1))
+                continue
+        out.extend(_extract_fetch_urls(entry, depth + 1))
+    return out
+
+
+def _is_public_https_url(raw_url: str) -> bool:
+    try:
+        parsed = urlsplit(raw_url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host or host == "localhost":
+        return False
+    if host.endswith((".local", ".internal", ".localhost", ".arpa")):
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return "." in host
+    return (
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
+    )
 
 
 def evaluate_acp_permission_request(
@@ -132,19 +296,23 @@ def evaluate_acp_permission_request(
     ``rawInput``. Never inspects ``toolCall.title``.
     """
     options = params.get("options")
+
+    def reject(reason: str) -> tuple[bool, str, str | None]:
+        return False, reason, _pick_option_id(options, "reject")
+
     tool_call = params.get("toolCall")
     if not isinstance(tool_call, Mapping):
-        return False, "tool_call_missing", _pick_option_id(options, "reject")
+        return reject("tool_call_missing")
 
     raw_kind = tool_call.get("kind")
     if not isinstance(raw_kind, str) or not raw_kind.strip():
-        return False, "tool_kind_missing", _pick_option_id(options, "reject")
+        return reject("tool_kind_missing")
     kind = raw_kind.strip().lower()
     is_fs_read = kind in _FILESYSTEM_READ_KINDS
     is_remote_read = kind in _REMOTE_READ_KINDS
     is_mutating = kind in _MUTATING_WORKSPACE_KINDS
     if not is_fs_read and not is_remote_read and not is_mutating:
-        return False, f"unrecognised_or_disallowed_kind:{kind}", _pick_option_id(options, "reject")
+        return reject(f"unrecognised_or_disallowed_kind:{kind}")
 
     payload_parts: list[str] = []
     if tool_call.get("content") is not None:
@@ -153,51 +321,71 @@ def evaluate_acp_permission_request(
         payload_parts.append(json.dumps(tool_call.get("rawInput"), sort_keys=True))
     payload = "\n".join(payload_parts)
     if _SENSITIVE_CONTENT_RE.search(payload) or _SECRET_PATH_RE.search(payload):
-        return False, "sensitive_content_blocked", _pick_option_id(options, "reject")
-    if is_remote_read and _FILE_SCHEME_RE.search(payload):
-        return False, "fetch_local_file_blocked", _pick_option_id(options, "reject")
+        return reject("sensitive_content_blocked")
 
     raw_locations = tool_call.get("locations")
-    locations = raw_locations if isinstance(raw_locations, list) else []
+    if raw_locations is not None and not isinstance(raw_locations, list):
+        return reject("locations_malformed")
+    locations = raw_locations or []
     if is_mutating and not locations:
-        return False, "mutating_tool_missing_locations", _pick_option_id(options, "reject")
+        return reject("mutating_tool_missing_locations")
     if is_fs_read and not locations:
-        return False, "filesystem_tool_missing_locations", _pick_option_id(options, "reject")
+        return reject("filesystem_tool_missing_locations")
+
+    try:
+        raw_input_paths = _extract_input_paths(tool_call.get("rawInput"))
+        content_paths = _extract_input_paths(tool_call.get("content"))
+        fetch_urls = (
+            [
+                *_extract_fetch_urls(tool_call.get("rawInput")),
+                *_extract_fetch_urls(tool_call.get("content")),
+            ]
+            if is_remote_read
+            else []
+        )
+    except _InputDepthError:
+        return reject("raw_input_depth_exceeded")
+
+    if is_remote_read:
+        if _FILE_SCHEME_RE.search(payload):
+            return reject("fetch_local_file_blocked")
+        if not fetch_urls:
+            return reject("fetch_url_missing")
+        for url in fetch_urls:
+            if not _is_public_https_url(url):
+                return reject(f"fetch_url_blocked:{url}")
 
     candidate_paths: list[str] = []
     for loc in locations:
         loc_path = loc.get("path") if isinstance(loc, Mapping) else None
         if not isinstance(loc_path, str) or not loc_path.strip():
-            return False, "location_path_missing", _pick_option_id(options, "reject")
+            return reject("location_path_missing")
         candidate_paths.append(loc_path.strip())
-    for input_path in _extract_input_paths(tool_call.get("rawInput")):
+    for input_path in (*raw_input_paths, *content_paths):
         clean_input = input_path.strip()
         if not clean_input:
-            return False, "location_path_missing", _pick_option_id(options, "reject")
+            return reject("location_path_missing")
         candidate_paths.append(clean_input)
 
     for clean_path in candidate_paths:
         if "\x00" in clean_path:
-            return False, "location_null_byte_blocked", _pick_option_id(options, "reject")
+            return reject("location_null_byte_blocked")
+        if _FILE_SCHEME_RE.search(clean_path):
+            return reject("file_uri_blocked")
         if _SECRET_PATH_RE.search(clean_path):
-            return False, f"secret_path_blocked:{clean_path}", _pick_option_id(options, "reject")
+            return reject(f"secret_path_blocked:{clean_path}")
         inside, resolved = _resolve_inside_workspace(clean_path, workspace_root)
         if resolved is None:
-            return (
-                False,
-                f"location_unresolvable:{clean_path}",
-                _pick_option_id(options, "reject"),
-            )
+            return reject(f"location_unresolvable:{clean_path}")
         if _SECRET_PATH_RE.search(str(resolved)):
-            return False, f"secret_path_blocked:{clean_path}", _pick_option_id(options, "reject")
+            return reject(f"secret_path_blocked:{clean_path}")
         if not inside:
-            return (
-                False,
-                f"location_outside_workspace:{clean_path}",
-                _pick_option_id(options, "reject"),
-            )
+            return reject(f"location_outside_workspace:{clean_path}")
 
-    return True, f"p6_allowed:{kind}", _pick_option_id(options, "allow")
+    allow_option = _pick_option_id(options, "allow")
+    if allow_option is None:
+        return reject("allow_once_unavailable")
+    return True, f"p6_allowed:{kind}", allow_option
 
 
 def validate_da5_launch(binary: str, extra_args: Sequence[str] = ()) -> tuple[str, ...]:
@@ -214,17 +402,32 @@ def validate_da5_launch(binary: str, extra_args: Sequence[str] = ()) -> tuple[st
 
 
 class AntigravityProcessOwner:
-    """Minimal supervisor half: prepares the per-sandbox state dir for ``agy acp``."""
+    """Minimal supervisor half: prepares config dir and workdir handoff for ``agy acp``."""
 
-    def __init__(self, log: Any, config_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        log: Any,
+        config_dir: Path | None = None,
+        *,
+        handoff_path: Path | None = None,
+    ) -> None:
         self._log = log
         self._config_dir = config_dir or resolve_antigravity_config_dir()
+        self._handoff_path = handoff_path or resolve_antigravity_handoff_path(self._config_dir)
 
     async def start(self, repositories: Sequence[RepoEntry], workdir: Path) -> None:
-        _ = repositories, workdir
         self._config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._config_dir.chmod(0o700)
-        self._log.info("antigravity.ready", config_dir=str(self._config_dir))
+        HarnessHandoff(
+            workdir=workdir,
+            config_dir=self._config_dir,
+            has_repository=bool(repositories),
+        ).write(self._handoff_path)
+        self._log.info(
+            "antigravity.ready",
+            config_dir=str(self._config_dir),
+            workdir=str(workdir),
+        )
 
     async def stop(self) -> None:
         return None
@@ -260,7 +463,6 @@ class AntigravityAcpHarness:
         self.session_id: str | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._reader: asyncio.Task[None] | None = None
-        self._stderr: asyncio.Task[None] | None = None
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._updates: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
         self._write_lock = asyncio.Lock()
@@ -271,15 +473,21 @@ class AntigravityAcpHarness:
     async def open(self) -> None:
         if self._process is not None and self._process.returncode is None:
             return
+        if self._process is not None or self._reader is not None:
+            await self.close()
+        self.session_id = None
+        self._supports_load = False
+        self._drain_pending_updates()
+
         command = validate_da5_launch(self.config.binary, self.config.extra_args)
         try:
             self._process = await asyncio.create_subprocess_exec(
                 *command,
                 cwd=self.config.workdir,
-                env=self._environ,
+                env=_clean_antigravity_env(self._environ),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
                 start_new_session=True,
                 limit=MAX_ACP_LINE_BYTES,
             )
@@ -287,7 +495,6 @@ class AntigravityAcpHarness:
             raise HarnessStartError(f"Failed to start Antigravity ACP server: {exc}") from exc
 
         self._reader = asyncio.create_task(self._read_loop(), name="agy-acp-reader")
-        self._stderr = asyncio.create_task(self._drain_stderr(), name="agy-acp-stderr")
 
         try:
             init_res = await self._request(
@@ -295,8 +502,10 @@ class AntigravityAcpHarness:
                 {"protocolVersion": 1, "clientCapabilities": {}},
                 timeout_seconds=RPC_TIMEOUT_SECONDS,
             )
-        except Exception as exc:
+        except BaseException as exc:
             await self.close()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise HarnessStartError(f"Antigravity ACP initialize failed: {exc}") from exc
 
         if init_res.get("protocolVersion") != 1:
@@ -312,16 +521,18 @@ class AntigravityAcpHarness:
 
     async def close(self) -> None:
         proc = self._process
+        reader = self._reader
         self._process = None
-        for task in (self._reader, self._stderr):
-            if task is not None and not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
         self._reader = None
-        self._stderr = None
-        if proc is not None and proc.returncode is None:
-            await terminate_owned_subprocess(proc, terminate_grace_seconds=STOP_TIMEOUT_SECONDS)
+        try:
+            if reader is not None and not reader.done():
+                reader.cancel()
+            if reader is not None:
+                with contextlib.suppress(BaseException):
+                    await reader
+        finally:
+            if proc is not None and proc.returncode is None:
+                await terminate_owned_subprocess(proc, terminate_grace_seconds=STOP_TIMEOUT_SECONDS)
 
     async def resume_session(self, persisted_id: str) -> bool:
         if not persisted_id or not self._supports_load:
@@ -347,14 +558,28 @@ class AntigravityAcpHarness:
             raise HarnessStartError("Antigravity ACP session/new returned no sessionId")
         self.session_id = sid
 
-    async def run_prompt(self, prompt: HarnessPrompt, emit: EventSink) -> TurnOutcome:
-        if not self.session_id:
-            await self.create_session()
-        assert self.session_id is not None
+    async def _emit_item(
+        self, item: Mapping[str, Any], emit: Callable[[BridgeEvent], Awaitable[None]]
+    ) -> None:
+        event = self._translate_update(item)
+        if event is not None:
+            await emit(event)
 
+    async def run_prompt(self, prompt: HarnessPrompt, emit: EventSink) -> TurnOutcome:
         async with self._turn_lock:
+            if not self.session_id:
+                await self.create_session()
+            assert self.session_id is not None
+
+            max_duration = (
+                self.limits.prompt_max_duration_seconds
+                if prompt.max_duration_seconds is None
+                else prompt.max_duration_seconds
+            )
+            if max_duration <= 0:
+                return TurnOutcome.failed("Antigravity ACP prompt budget exhausted")
+
             self._drain_pending_updates()
-            max_duration = prompt.max_duration_seconds or self.limits.prompt_max_duration_seconds
             prompt_task = asyncio.create_task(
                 self._request(
                     "session/prompt",
@@ -366,6 +591,7 @@ class AntigravityAcpHarness:
                 ),
                 name="agy-acp-prompt",
             )
+            get_task: asyncio.Task[dict[str, Any] | None] | None = None
             try:
                 while not prompt_task.done():
                     get_task = asyncio.create_task(self._updates.get())
@@ -375,40 +601,49 @@ class AntigravityAcpHarness:
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     if not done:
-                        get_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await get_task
+                        prompt_task.cancel()
                         await self.abort()
+                        with contextlib.suppress(BaseException):
+                            await prompt_task
                         return TurnOutcome.failed(
                             "Antigravity ACP turn timed out due to inactivity"
                         )
                     if get_task in done:
                         item = get_task.result()
+                        get_task = None
                         if item is None:
                             break
-                        event = self._translate_update(item)
-                        if event is not None:
-                            await emit(event)
-                    else:
-                        get_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await get_task
+                        await self._emit_item(item, emit)
 
                 while not self._updates.empty():
                     item = self._updates.get_nowait()
                     if item is not None:
-                        event = self._translate_update(item)
-                        if event is not None:
-                            await emit(event)
+                        await self._emit_item(item, emit)
 
                 result = await prompt_task
             except asyncio.CancelledError:
                 prompt_task.cancel()
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(BaseException):
                     await self.abort()
+                    await prompt_task
                 raise
+            except TimeoutError:
+                prompt_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await self.abort()
+                    await prompt_task
+                return TurnOutcome.failed("Antigravity ACP turn exceeded max duration")
             except Exception as exc:
-                return TurnOutcome.failed(str(exc))
+                prompt_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await self.abort()
+                    await prompt_task
+                return TurnOutcome.failed(str(exc) or exc.__class__.__name__)
+            finally:
+                if get_task is not None and not get_task.done():
+                    get_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await get_task
 
             stop_reason = str(result.get("stopReason") or "end_turn")
             if stop_reason == "cancelled":
@@ -495,7 +730,14 @@ class AntigravityAcpHarness:
     async def _read_loop(self) -> None:
         assert self._process is not None and self._process.stdout is not None
         try:
-            while raw := await self._process.stdout.readline():
+            while True:
+                try:
+                    raw = await self._process.stdout.readline()
+                except ValueError as exc:
+                    self.log.warn("antigravity.acp_line_oversized", reason=str(exc))
+                    continue
+                if not raw:
+                    break
                 text = raw.decode("utf-8", errors="replace").strip()
                 if not text:
                     continue
@@ -505,11 +747,12 @@ class AntigravityAcpHarness:
                     continue
                 if not isinstance(msg, dict):
                     continue
+                raw_id = msg.get("id")
                 if "id" in msg and ("result" in msg or "error" in msg):
-                    fut = self._pending.get(int(msg["id"]))
+                    fut = self._pending.get(raw_id) if type(raw_id) is int else None
                     if fut is not None and not fut.done():
-                        if "error" in msg:
-                            err_obj = msg["error"]
+                        err_obj = msg.get("error")
+                        if err_obj is not None:
                             err_msg = (
                                 err_obj.get("message")
                                 if isinstance(err_obj, Mapping)
@@ -525,6 +768,18 @@ class AntigravityAcpHarness:
                     params = msg.get("params")
                     if isinstance(params, Mapping):
                         await self._updates.put(dict(params))
+                elif "id" in msg and "method" in msg:
+                    if type(raw_id) in (int, str):
+                        await self._send(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": raw_id,
+                                "error": {
+                                    "code": -32601,
+                                    "message": f"Method not found: {msg.get('method')}",
+                                },
+                            }
+                        )
         finally:
             for fut in self._pending.values():
                 if not fut.done():
@@ -544,8 +799,3 @@ class AntigravityAcpHarness:
         else:
             outcome = {"outcome": "cancelled"}
         await self._send({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": outcome}})
-
-    async def _drain_stderr(self) -> None:
-        assert self._process is not None and self._process.stderr is not None
-        while await self._process.stderr.readline():
-            pass
