@@ -242,3 +242,33 @@ describe("Codex pinned native compatibility", () => {
     ).toBe("provider_auth");
   });
 });
+
+describe("Antigravity DA4/DA5 direct sandbox auth policy", () => {
+  const selections = {
+    anthropic: { mode: "api_key" as const },
+    openai: { mode: "provider_account" as const, accountId: "b".repeat(32) },
+  };
+
+  it("recognizes antigravity across catalog helpers", () => {
+    expect(isValidHarness("antigravity")).toBe(true);
+    expect(getValidHarnessOrDefault("antigravity")).toBe("antigravity");
+    expect(harnessSupportsModel("antigravity", "anthropic/claude-sonnet-4-6")).toBe(true);
+  });
+
+  it("strips external provider selections while preserving UI state across switches", () => {
+    expect(selectHarnessProviderSelections("antigravity", selections)).toEqual({});
+    expect(reconcileProviderSelectionsForHarness("antigravity", selections)).toBe(selections);
+  });
+
+  it("rejects all external provider auth modes including legacy_scoped_oauth", () => {
+    for (const mode of ["legacy_scoped_oauth", "api_key", "provider_account"] as const) {
+      expect(harnessSupportsProviderAuth("antigravity", "openai", mode)).toBe(false);
+    }
+    expect(checkHarnessCompatibility("antigravity", "anthropic/claude-sonnet-4-6")).toBeNull();
+    const incompat = checkHarnessCompatibility("antigravity", "anthropic/claude-sonnet-4-6", {
+      anthropic: "api_key",
+    });
+    expect(incompat?.code).toBe("provider_auth");
+    expect(incompat?.message).toContain("direct sandbox sign-in");
+  });
+});
